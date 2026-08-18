@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:speech_to_text/speech_to_text.dart' as stt;
-import 'package:flutter_tts/flutter_tts.dart';
-import 'package:http/http.dart' as http;
-import 'dart:convert';
+import 'services/speech_service.dart';
+import 'services/api_service.dart';
+import 'config.dart';
 
 void main() {
   runApp(const JarvisApp());
@@ -33,107 +32,106 @@ class JarvisHome extends StatefulWidget {
 }
 
 class _JarvisHomeState extends State<JarvisHome> {
-  final stt.SpeechToText _speechToText = stt.SpeechToText();
-  final FlutterTts _tts = FlutterTts();
+  final SpeechService _speechService = SpeechService();
+  bool _isJarvisActive = false;
   bool _isListening = false;
-  bool _jarvisActive = false;
   String _userInput = '';
-  String _jarvisResponse = 'Say "Jarvis" to activate me, Sir.';
-  final String _backendUrl = 'http://10.0.2.2:8000'; // Android emulator
-  // For physical device, use your computer's IP: http://192.168.x.x:8000
+  String _jarvisResponse =
+      'Say "Jarvis" to activate me, Sir. | मुझे सक्रिय करने के लिए "जरविस" कहें, सर।';
+  bool _backendConnected = false;
+  String _currentLanguage = JarvisConfig.LANGUAGE_ENGLISH;
+  String _selectedLanguage = JarvisConfig.LANGUAGE_ENGLISH;
 
   @override
   void initState() {
     super.initState();
-    _initializeSpeech();
-    _initializeTTS();
+    _initializeJarvis();
   }
 
-  void _initializeSpeech() async {
-    bool available = await _speechToText.initialize(
-      onError: (error) {
-        print('Speech recognition error: $error');
-        _updateResponse('Speech recognition unavailable, Sir.');
-      },
-      onStatus: (status) => print('Speech status: $status'),
-    );
-    if (available) {
-      print('Speech recognition initialized');
+  Future<void> _initializeJarvis() async {
+    // Initialize speech services
+    await _speechService.initialize();
+
+    // Check backend connection
+    final health = await ApiService.healthCheck();
+    setState(() {
+      _backendConnected = health['status'] == 'healthy';
+    });
+
+    if (_backendConnected) {
+      print('✅ Backend connected!');
+      _startWakeWordDetection();
+    } else {
+      print('❌ Cannot connect to backend at ${JarvisConfig.BACKEND_URL}');
+      _updateResponse(
+          'Sir, I cannot connect to the backend server. | सर, मैं बैकएंड सर्वर से कनेक्ट नहीं कर सकता।');
     }
   }
 
-  void _initializeTTS() async {
-    await _tts.setLanguage("en-US");
-    await _tts.setPitch(1.0);
-    await _tts.setSpeechRate(0.5);
-  }
+  void _startWakeWordDetection() {
+    _speechService.startListening((recognizedWords) {
+      setState(() {
+        _userInput = recognizedWords;
+        _currentLanguage = SpeechService.detectLanguage(recognizedWords);
+      });
 
-  void _startListening() async {
-    if (!_isListening) {
-      bool available = await _speechToText.initialize();
-      if (available) {
-        setState(() => _isListening = true);
-        _speechToText.listen(
-          onResult: (result) {
-            setState(() {
-              _userInput = result.recognizedWords.toLowerCase();
-            });
+      // Check for any wake word
+      bool wakeWordDetected = JarvisConfig.ALL_WAKE_WORDS
+          .any((word) => recognizedWords.contains(word));
 
-            // Check for wake word
-            if (_userInput.contains('jarvis') && !_jarvisActive) {
-              _activateJarvis();
-            }
-            // If already active, listen for command
-            else if (_jarvisActive && result.finalResult) {
-              _processCommand(_userInput);
-            }
-          },
-        );
+      if (wakeWordDetected && !_isJarvisActive) {
+        _activateJarvis();
+      } else if (_isJarvisActive && _userInput.isNotEmpty) {
+        _processCommand(_userInput);
       }
-    }
+    });
   }
 
-  void _stopListening() {
-    _speechToText.stop();
-    setState(() => _isListening = false);
+  Future<void> _activateJarvis() async {
+    setState(() => _isJarvisActive = true);
+
+    String response = _currentLanguage == JarvisConfig.LANGUAGE_HINDI
+        ? 'जी सर। मैं सुन रहा हूँ।'
+        : 'Yes, Sir. I am listening.';
+
+    _updateResponse(response);
+    _speechService.setLanguage(_currentLanguage);
+    await _speechService.speak(response);
+    _startWakeWordDetection();
   }
 
-  void _activateJarvis() async {
-    setState(() => _jarvisActive = true);
-    _updateResponse('Yes, Sir. I am listening.');
-    await _speak('Yes, Sir. I am listening.');
-  }
+  Future<void> _processCommand(String command) async {
+    _speechService.stopListening();
 
-  void _processCommand(String command) async {
-    print('Processing command: $command');
-    _stopListening();
-
-    // Remove "jarvis" from command if present
-    String cleanCommand = command.replaceAll('jarvis', '').trim();
-
-    try {
-      final response = await http.post(
-        Uri.parse('$_backendUrl/query'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'user_input': cleanCommand, 'action_type': 'query'}),
-      ).timeout(const Duration(seconds: 10));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        String answer = data['response'] ?? 'I could not understand that, Sir.';
-        _updateResponse(answer);
-        await _speak(answer);
-      } else {
-        _updateResponse('Error connecting to backend, Sir.');
-      }
-    } catch (e) {
-      print('Error: $e');
-      _updateResponse('Connection error, Sir. Is the backend running?');
+    // Remove wake words
+    String cleanCommand = command;
+    for (String wakeWord in JarvisConfig.ALL_WAKE_WORDS) {
+      cleanCommand = cleanCommand.replaceAll(wakeWord, '').trim();
     }
 
-    // Resume listening
-    Future.delayed(const Duration(seconds: 2), () {
-      _startListening();
+    if (cleanCommand.isEmpty) {
+      _startWakeWordDetection();
+      return;
+    }
+
+    String processingMsg = _currentLanguage == JarvisConfig.LANGUAGE_HINDI
+        ? 'आपके अनुरोध को संसाधित कर रहा हूँ, सर...'
+        : 'Processing your request, Sir...';
+
+    _updateResponse(processingMsg);
+
+    final response =
+        await ApiService.query(cleanCommand, _currentLanguage);
+    String answer = response['response'] ?? 'I could not process that, Sir.';
+
+    _updateResponse(answer);
+    _speechService.setLanguage(
+        response['detected_language'] ?? _currentLanguage);
+    await _speechService.speak(answer);
+
+    // Resume listening after a brief delay
+    Future.delayed(const Duration(seconds: 1), () {
+      _startWakeWordDetection();
     });
   }
 
@@ -143,10 +141,6 @@ class _JarvisHomeState extends State<JarvisHome> {
     });
   }
 
-  Future<void> _speak(String text) async {
-    await _tts.speak(text);
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -154,6 +148,60 @@ class _JarvisHomeState extends State<JarvisHome> {
         title: const Text('🤖 Jarvis Assistant'),
         centerTitle: true,
         elevation: 0,
+        actions: [
+          Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: PopupMenuButton<String>(
+              onSelected: (String language) {
+                setState(() {
+                  _selectedLanguage = language;
+                  _currentLanguage = language;
+                });
+                _speechService.setLanguage(language);
+
+                String msg = language == JarvisConfig.LANGUAGE_HINDI
+                    ? 'भाषा हिंदी में बदल दी गई है'
+                    : 'Language changed to English';
+                _updateResponse(msg);
+              },
+              itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+                const PopupMenuItem<String>(
+                  value: JarvisConfig.LANGUAGE_ENGLISH,
+                  child: Text('🇬🇧 English'),
+                ),
+                const PopupMenuItem<String>(
+                  value: JarvisConfig.LANGUAGE_HINDI,
+                  child: Text('🇮🇳 हिंदी'),
+                ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16.0),
+                child: Center(
+                  child: Text(
+                    _selectedLanguage == JarvisConfig.LANGUAGE_HINDI
+                        ? '🇮🇳 हिंदी'
+                        : '🇬🇧 English',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: Center(
+              child: Text(
+                _backendConnected ? '✅ Connected' : '❌ Offline',
+                style: TextStyle(
+                  color: _backendConnected ? Colors.green : Colors.red,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
       body: Container(
         decoration: BoxDecoration(
@@ -178,10 +226,10 @@ class _JarvisHomeState extends State<JarvisHome> {
                   height: 150,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: _jarvisActive ? Colors.green : Colors.grey,
+                    color: _isJarvisActive ? Colors.green : Colors.grey,
                     boxShadow: [
                       BoxShadow(
-                        color: _jarvisActive
+                        color: _isJarvisActive
                             ? Colors.green.withOpacity(0.5)
                             : Colors.grey.withOpacity(0.3),
                         blurRadius: 20,
@@ -197,9 +245,22 @@ class _JarvisHomeState extends State<JarvisHome> {
                   ),
                 ),
                 const SizedBox(height: 30),
+                // Language indicator
+                Text(
+                  'Language: ${_currentLanguage == JarvisConfig.LANGUAGE_HINDI ? 'हिंदी' : 'English'}',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    color: Colors.white70,
+                  ),
+                ),
+                const SizedBox(height: 10),
                 // User input display
                 Text(
-                  _userInput.isEmpty ? 'Listening for wake word...' : _userInput,
+                  _userInput.isEmpty
+                      ? (_selectedLanguage == JarvisConfig.LANGUAGE_HINDI
+                          ? 'वेक वर्ड के लिए सुन रहा हूँ...'
+                          : 'Listening for wake word...')
+                      : _userInput,
                   style: const TextStyle(
                     fontSize: 16,
                     color: Colors.white70,
@@ -232,28 +293,28 @@ class _JarvisHomeState extends State<JarvisHome> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     ElevatedButton.icon(
-                      onPressed: _jarvisActive ? _stopListening : _startListening,
-                      icon: Icon(_jarvisActive ? Icons.stop : Icons.mic),
-                      label: Text(_jarvisActive ? 'Stop' : 'Start'),
+                      onPressed: () async {
+                        if (_isJarvisActive) {
+                          setState(() => _isJarvisActive = false);
+                          _speechService.stopListening();
+                          String msg = _selectedLanguage ==
+                                  JarvisConfig.LANGUAGE_HINDI
+                              ? 'निष्क्रिय, सर।'
+                              : 'Deactivated, Sir.';
+                          _updateResponse(msg);
+                        } else {
+                          await _activateJarvis();
+                        }
+                      },
+                      icon: Icon(_isJarvisActive ? Icons.stop : Icons.mic),
+                      label: Text(_isJarvisActive ? 'Deactivate' : 'Activate'),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _jarvisActive ? Colors.red : Colors.green,
+                        backgroundColor:
+                            _isJarvisActive ? Colors.red : Colors.green,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 30,
                           vertical: 15,
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 20),
-                    ElevatedButton.icon(
-                      onPressed: () {
-                        setState(() => _jarvisActive = false);
-                        _stopListening();
-                        _updateResponse('Deactivated, Sir.');
-                      },
-                      icon: const Icon(Icons.power_settings_new),
-                      label: const Text('Reset'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.orange,
                       ),
                     ),
                   ],
@@ -268,8 +329,7 @@ class _JarvisHomeState extends State<JarvisHome> {
 
   @override
   void dispose() {
-    _speechToText.stop();
-    _tts.stop();
+    _speechService.dispose();
     super.dispose();
   }
 }
