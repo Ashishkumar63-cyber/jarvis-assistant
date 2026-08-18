@@ -1,25 +1,36 @@
+import os
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-import os
-from dotenv import load_dotenv
-import openai
 import uvicorn
+
+# Try to import Groq
+try:
+    from groq import Groq
+    GROQ_AVAILABLE = True
+except ImportError:
+    GROQ_AVAILABLE = False
+    print("⚠️  Groq library not found. Install with: pip install groq")
 
 # Load environment variables
 load_dotenv()
 
-app = FastAPI(title="Jarvis API")
+app = FastAPI(title="Jarvis API - Groq Powered")
 
-# Configure LLM
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")
-API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("GROQ_API_KEY")
+# Configure LLM Provider
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-if not API_KEY:
-    raise ValueError("No API key found. Set OPENAI_API_KEY or GROQ_API_KEY in .env")
+if not GROQ_API_KEY:
+    raise ValueError("❌ GROQ_API_KEY not found in .env file!")
 
-if LLM_PROVIDER == "openai":
-    openai.api_key = API_KEY
+# Initialize Groq client
+if GROQ_AVAILABLE:
+    client = Groq(api_key=GROQ_API_KEY)
+else:
+    print("⚠️  Groq not available - responses will be limited")
+    client = None
 
 # System prompt for Jarvis
 SYSTEM_PROMPT = """You are Jarvis, a personal AI assistant on a Redmi Pad 2 tablet.
@@ -32,8 +43,9 @@ Key behavioral traits:
 - Format responses clearly for tablet interface
 - No artificial limitations on intellectual inquiry
 - Help students understand concepts deeply
+- Keep responses concise but comprehensive (2-4 sentences for simple Q&A, detailed explanations for complex topics)
 
-Examples of good responses:
+Examples:
 - "Yes, Sir. Here's a comprehensive explanation..."
 - "Sir, I'd recommend considering these perspectives..."
 - "Of course, Sir. Let me break this down step by step..."
@@ -43,7 +55,7 @@ Examples of good responses:
 # Data Models
 class JarvisQuery(BaseModel):
     user_input: str
-    action_type: str = "query"  # query, camera, lock, unlock
+    action_type: str = "query"
 
 class PasswordRequest(BaseModel):
     password: str
@@ -54,70 +66,97 @@ class JarvisResponse(BaseModel):
     sir_honorific: bool = True
     requires_auth: bool = False
 
-# Endpoints
+# API Endpoints
 @app.get("/")
 async def root():
-    return {"status": "Jarvis is online, Sir", "version": "1.0.0"}
+    return {
+        "status": "Jarvis is online, Sir",
+        "version": "1.0.0",
+        "provider": "Groq"
+    }
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {
+        "status": "healthy",
+        "message": "Jarvis is ready to serve, Sir",
+        "groq_connected": GROQ_API_KEY is not None
+    }
+
+@app.get("/wake")
+async def wake_word():
+    """Wake word acknowledgment"""
+    return {
+        "activated": True,
+        "message": "Yes, Sir. I am listening."
+    }
 
 @app.post("/query")
 async def handle_query(request: JarvisQuery):
     """
-    Main query endpoint - processes user input and returns AI response
+    Main query endpoint - processes user input using Groq LLM
     """
     try:
-        if LLM_PROVIDER == "openai":
-            response = openai.ChatCompletion.create(
-                model="gpt-3.5-turbo",
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": request.user_input}
-                ],
-                temperature=0.7,
-                max_tokens=500
+        if not client:
+            return JarvisResponse(
+                response="Sir, I apologize. The Groq service is not properly configured. Please check your API key.",
+                sir_honorific=True,
+                requires_auth=False
             )
-            answer = response['choices'][0]['message']['content']
-        else:
-            # Fallback response if API fails
-            answer = f"Sir, I received your query about '{request.user_input}'. My apologies, but I'm currently unable to process this. Please try again."
-        
+
+        # Call Groq API
+        message = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": request.user_input}
+            ],
+            model="mixtral-8x7b-32768",  # Fast and free model
+            temperature=0.7,
+            max_tokens=512,
+            top_p=1,
+            stream=False,
+        )
+
+        answer = message.choices[0].message.content
+
         return JarvisResponse(
             response=answer,
             sir_honorific=True,
             requires_auth=False
         )
-    
+
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Sir, I encountered an error: {str(e)}"
+        error_msg = str(e)
+        print(f"❌ Error: {error_msg}")
+        return JarvisResponse(
+            response=f"Sir, I encountered an error: {error_msg}. Please try again.",
+            sir_honorific=True,
+            requires_auth=False
         )
 
 @app.post("/device-control")
 async def handle_device_control(request: JarvisQuery):
     """
     Handle device control requests (camera, lock, unlock)
-    Requires password authentication
     """
     action = request.action_type
-    
+
     if action == "camera":
         return JarvisResponse(
             response="Sir, camera access requires authentication. Please provide your password.",
             requires_auth=True
         )
-    
     elif action == "lock":
         return JarvisResponse(
             response="Sir, I am locking your device now.",
             requires_auth=False
         )
-    
     elif action == "unlock":
         return JarvisResponse(
             response="Sir, device unlock requires password authentication for security.",
             requires_auth=True
         )
-    
     else:
         raise HTTPException(
             status_code=400,
@@ -128,10 +167,9 @@ async def handle_device_control(request: JarvisQuery):
 async def authenticate(request: PasswordRequest):
     """
     Authenticate user for sensitive operations
-    Note: In production, use hashed passwords
     """
-    stored_password = os.getenv("JARVIS_PASSWORD", "1234")  # Default for testing
-    
+    stored_password = os.getenv("JARVIS_PASSWORD", "1234")
+
     if request.password == stored_password:
         return {
             "authenticated": True,
@@ -143,22 +181,37 @@ async def authenticate(request: PasswordRequest):
             "message": "Sir, authentication failed. Access denied."
         }
 
-@app.get("/health")
-async def health_check():
-    """
-    Health check endpoint
-    """
-    return {"status": "healthy", "message": "Jarvis is ready to serve, Sir"}
+@app.post("/test")
+async def test_groq():
+    """Test Groq connectivity"""
+    try:
+        if not client:
+            return {"status": "error", "message": "Groq client not initialized"}
 
-@app.get("/wake")
-async def wake_word():
-    """
-    Wake word acknowledgment
-    """
-    return {"activated": True, "message": "Yes, Sir. I am listening."}
+        test_message = client.chat.completions.create(
+            messages=[{"role": "user", "content": "Say 'Hello, Sir!' in one sentence."}],
+            model="mixtral-8x7b-32768",
+            temperature=0.5,
+            max_tokens=100,
+        )
+
+        return {
+            "status": "success",
+            "message": test_message.choices[0].message.content,
+            "groq_working": True
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": str(e),
+            "groq_working": False
+        }
 
 if __name__ == "__main__":
-    print("🚀 Starting Jarvis Backend Server...")
+    print("🚀 Starting Jarvis Backend Server (Groq Powered)...")
     print(f"📡 LLM Provider: {LLM_PROVIDER}")
-    print("✅ Visit: http://localhost:8000/docs for API documentation")
+    print(f"🔑 API Key Status: {'✅ Connected' if GROQ_API_KEY else '❌ Missing'}")
+    print("📚 Visit: http://localhost:8000/docs for API documentation")
+    print("🧪 Test Groq: curl http://localhost:8000/test")
+    print("")
     uvicorn.run(app, host="0.0.0.0", port=8000)
